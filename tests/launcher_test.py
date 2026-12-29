@@ -342,7 +342,7 @@ def s_remote(b, edge, server, host):
     check(tv.at(LAUNCHER), "a cancelled press does not come back when the server answers")
     tv.page.keyboard.down("ArrowDown"); [tv.page.keyboard.down("ArrowDown") for _ in range(6)]; tv.page.keyboard.up("ArrowDown")
     check(tv.focus() == "to-advanced", "a held arrow stops at the end")
-    tv.page.mouse.move(1000, 300)
+    tv.page.mouse.move(1000, 300, steps=4)
     check(tv.focus() == "night", "Silk's cursor: hovering moves the focus")
     tv.page.evaluate("document.activeElement.blur()"); tv.press("Enter")
     check(tv.wait(lambda: tv.at(EVENT), 5), "OK with the focus lost still opens Game Night")
@@ -390,7 +390,7 @@ def s_coldstart(b, edge, server, host):
     tv.press("ArrowLeft"); check(tv.focus() == "night", "Left goes back", tv.focus())
     for _ in range(24):
         tv.page.clock.run_for(30000); time.sleep(.06)
-    check("Stopped trying" in tv.words("#st-d"), "about ten minutes later it stops and says so", tv.words("#st-d"))
+    check("stopped trying" in tv.words("#night-sub"), "about ten minutes later it stops and says so", tv.words("#night-sub"))
     n1 = len(edge.log())
     for _ in range(20):
         tv.page.clock.run_for(30000); time.sleep(.03)
@@ -439,7 +439,7 @@ def s_coldstart(b, edge, server, host):
     # Wi-Fi off, then on.
     ctx = ctx_for(b); tv = TV(ctx).open(); tv.page.wait_for_timeout(600)
     ctx.set_offline(True)
-    check(tv.wait(lambda: tv.words("#st-t") == "Reconnecting" and "no network" in tv.words("#st-d") and "Connection lost" in tv.words("#tour-sub"), 5),
+    check(tv.wait(lambda: tv.words("#st-t") == "Reconnecting" and "No network" in tv.words("#st-d") and "Connection lost" in tv.words("#tour-sub"), 5),
           "Wi-Fi lost on the menu: says so, for both choices", (tv.words("#st-t"), tv.words("#st-d"), tv.words("#tour-sub")))
     r = tv.page.evaluate(SAFE); check(not r["bad"], "reconnecting screen fits", r)
     tv.shot("after-menu-no-network-1080p")
@@ -452,12 +452,120 @@ def s_coldstart(b, edge, server, host):
     ctx.close()
     # The server goes away while the menu is up, then returns, with nobody there.
     ctx = ctx_for(b); tv = TV(ctx); tv.page.clock.install(); tv.open(); tv.page.clock.run_for(1000)
-    check(tv.words("#st-t") == UP, "menu left open: server up")
+    check(tv.wait(lambda: tv.words("#st-t") == UP, 5), "menu left open: server up", tv.words("#st-t"))
     edge.set("games", "down"); tv.page.clock.run_for(300000); time.sleep(.3); tv.page.clock.run_for(5000)
-    check(tv.words("#st-t") == "Reconnecting", "five minutes later it notices the server went away", tv.words("#st-t"))
+    check(tv.words("#st-t") == "Not answering" and "Wi-Fi" not in tv.words("#st-d") and "Tournaments works" in tv.words("#st-d"),
+          "five minutes later it notices the server went away, without blaming the Wi-Fi", (tv.words("#st-t"), tv.words("#st-d")))
+    time.sleep(.2); tv.shot("after-games-stopped-1080p")
     edge.set("games", "up"); tv.page.clock.run_for(4000); time.sleep(.3); tv.page.clock.run_for(1000)
     check(tv.words("#st-t") == UP and tv.at(LAUNCHER), "and notices it is back, without opening anything", tv.words("#st-t"))
     ctx.close()
+
+
+def s_hold(b, edge, server, host):
+    """Regressions for the design review of 9c90e27."""
+    # 1. A silent game server must not hold the browser's own page load open.
+    for press in (False, True):
+        ctx = ctx_for(b); tv = TV(ctx); edge.set("games", "hang"); asked = len([e for e in edge.log() if e["site"] == "games"])
+        if press:                                      # an OK that lands before the page has loaded
+            tv.page.add_init_script("document.addEventListener('DOMContentLoaded', () => document.getElementById('night').click())")
+        t = time.time(); tv.page.goto(LAUNCHER, wait_until="load", timeout=40000); took = time.time() - t
+        check(took < 2, f"silent game server: the page load finishes at once{' (OK pressed during it)' if press else ''}", f"{took:.1f} s")
+        note(f"load event after {took:.2f} s with the game server silent{', OK pressed first' if press else ''}")
+        check(tv.wait(lambda: len([e for e in edge.log() if e["site"] == "games"]) > asked and tv.words("#st-t") == "Waking up", 8), "and the server was asked, after the load", tv.words("#st-t"))
+        if press:
+            check(tv.view() == "opening", "that early OK is saved", tv.view())
+            edge.set("games", "up"); check(tv.wait(lambda: tv.at(EVENT), 27), "and opens Game Night when the server answers", tv.page.url)
+        edge.set("games", "up"); ctx.close()
+
+    # 2. Only Game Night is carried on after a restart (new context = new browser session).
+    ids = ("tour", "b-survey", "b-linked", "b-offtop", "b-trivia", "to-advanced", "nonsense")
+    for i in ids:
+        ctx = ctx_for(b); tv = TV(ctx)
+        tv.page.add_init_script("if (!window.name) { window.name = 'seeded'; localStorage.setItem('gngtv_last', JSON.stringify({id: '%s', at: Date.now() - 600000})); }" % i)
+        tv.open(); tv.page.wait_for_timeout(400)
+        check(tv.view() == "menu" and tv.focus() == "night" and tv.page.evaluate("localStorage.gngtv_last") is None,
+              f"saved '{i}' from before is ignored and forgotten: menu, Game Night selected", (tv.view(), tv.focus()))
+        if i == "tour":
+            tv.page.wait_for_timeout(9500); check(tv.at(LAUNCHER) and tv.view() == "menu", "and nothing opens by itself", tv.page.url)
+        ctx.close()
+    ctx = ctx_for(b); tv = TV(ctx)
+    tv.page.add_init_script("localStorage.setItem('gngtv_last', JSON.stringify({id: 'night', at: Date.now() - 600000}))")
+    tv.open(); check(tv.view() == "resume", "saved 'night' is still carried on", tv.view()); ctx.close()
+    for state, label in (({"v": "opening", "id": "tour"}, "waiting for Tournaments"), ({"v": "opening", "id": "b-trivia"}, "waiting for one board"),
+                         ({"v": "advanced", "f": "b-offtop"}, "Advanced")):
+        ctx = ctx_for(b); tv = TV(ctx).open()
+        tv.page.evaluate("s => { history.replaceState(s, ''); sessionStorage.clear(); }", state)
+        tv.page.reload(); tv.page.wait_for_timeout(1500)
+        check(tv.at(LAUNCHER) and tv.view() == "menu" and tv.focus() == "night", f"a page brought back on '{label}' starts at the menu", (tv.page.url, tv.view(), tv.focus()))
+        ctx.close()
+    for keys, where, name in ((["ArrowDown", "Enter"], TOUR, "Tournaments"), (["ArrowDown", "ArrowDown", "Enter", "Enter"], None, "a single board")):
+        ctx = ctx_for(b); tv = TV(ctx).open()
+        for k in keys:
+            tv.press(k); tv.page.wait_for_timeout(600)
+        check(tv.wait(lambda: not tv.at(LAUNCHER)) and (where is None or tv.page.url == where), f"{name} is still directly selectable", tv.page.url)
+        p2 = ctx.new_page(); tv2 = TV(ctx, p2).open(); p2.wait_for_timeout(500)       # same storage, new tab session
+        check(tv2.view() == "menu" and tv2.focus() == "night", f"after {name}, a fresh start is the menu", tv2.view()); ctx.close()
+
+    # 3. The Wi-Fi is only named when nothing answers.
+    ctx = ctx_for(b); tv = TV(ctx).open(); tv.wait(lambda: tv.words("#st-t") == UP)
+    seen = lambda: tv.page.evaluate("document.querySelector('#screen').innerText")  # noqa: E731
+    edge.set("games", "down"); tv.press("Enter"); tv.page.wait_for_timeout(1500); bad = ""
+    for _ in range(24):
+        tv.page.wait_for_timeout(500); s = seen()
+        bad = bad or (s if any(w in s for w in ("Wi-Fi", "Connection lost", "Reconnecting", "No network")) else "")
+    check(not bad and tv.words("#st-t") == "Not answering" and "Tournaments works" in tv.words("#st-d"),
+          "game server stops, Tournaments answers: 12 s without a word about Wi-Fi", bad or tv.words("#st-d"))
+    edge.set("tour", "down")
+    check(tv.wait(lambda: tv.words("#st-t") == "Reconnecting" and "Wi-Fi" in tv.words("#st-d"), 15), "then Tournaments stops too: now it says to check the Wi-Fi", (tv.words("#st-t"), tv.words("#st-d")))
+    edge.set("tour", "up"); ctx.close()
+    ctx = ctx_for(b); tv = TV(ctx); tv.page.add_init_script("Object.defineProperty(navigator, 'onLine', { get: () => false })")
+    edge.set("games", "down"); tv.open()
+    check(tv.wait(lambda: "Tournaments works" in tv.words("#st-d") or tv.words("#st-t") == "Waking up", 5) and "Wi-Fi" not in seen(),
+          "a TV that wrongly reports 'offline' while Tournaments answers: no word about Wi-Fi", tv.words("#st-d"))
+    edge.set("games", "up"); ctx.close()
+
+    # 5. A resting pointer never takes the selection; a moving one does.
+    for x, y, where in ((1400, 960, "the last row"), (1400, 500, "a board")):
+        ctx = ctx_for(b); tv = TV(ctx).open(); tv.page.mouse.move(x - 9, y); tv.page.mouse.move(x, y); tv.page.wait_for_timeout(300)
+        tv.page.focus("#to-advanced"); tv.press("Enter"); tv.page.wait_for_timeout(700)
+        check(tv.view() == "advanced" and tv.focus() == "b-survey", f"pointer resting over {where}: Advanced opens on Survey Says", tv.focus())
+        tv.press("ArrowDown", "ArrowDown", "ArrowDown"); tv.page.mouse.move(x, y); tv.page.wait_for_timeout(500)
+        check(tv.focus() == "b-trivia", "arrows win, and a report from the same place changes nothing", tv.focus())
+        tv.page.mouse.move(x + 6, y)
+        check(tv.focus() == ("from-advanced" if y == 960 else "b-linked"), "a real movement takes the selection", tv.focus())
+        ctx.close()
+
+
+def s_room(b, edge, server, host):
+    """More of the design review: the waiting and not-answering words have room at every size."""
+    ROOM = """() => { const bad=[], rem=parseFloat(getComputedStyle(document.documentElement).fontSize), lines=el=>{ const c=document.createRange(); c.selectNodeContents(el);
+        return [...new Set([...c.getClientRects()].map(r=>Math.round(r.top)))].length; }, wide=el=>{ const c=document.createRange(); c.selectNodeContents(el); return c.getBoundingClientRect(); };
+      if (lines(document.querySelector('#st-d'))>2) bad.push('status: '+lines(document.querySelector('#st-d'))+' lines');
+      for (const el of document.querySelectorAll('.sub,.cta')) { if (!el.checkVisibility()) continue; const p=el.closest('.pick').getBoundingClientRect(), r=wide(el), f=document.querySelector('#force');
+        if (lines(el)>1) bad.push('wraps: '+el.textContent);
+        let right=p.right-4*rem; if (f.checkVisibility()&&f.parentNode===el.closest('.cell')) { const q=f.getBoundingClientRect(); if (q.top<r.bottom&&q.bottom>r.top) right=q.left; }
+        if (right-r.right < 2*rem) bad.push('only '+Math.round((right-r.right)/rem*16)+'px left after: '+el.textContent); }
+      return bad; }"""
+    for size in SIZES:
+        def room(label):
+            r = tv.page.evaluate(ROOM); f = tv.page.evaluate(SAFE)
+            check(not r and not f["bad"], f"{size}: {label}: one line, 32px to spare, status in two lines", (r, f["bad"]))
+        for service, keys, name in (("games", [], "Game Night"), ("tour", ["ArrowDown"], "Tournaments"), ("games", ["ArrowDown", "ArrowDown", "Enter"], "Advanced")):
+            ctx = ctx_for(b, size); tv = TV(ctx); tv.page.clock.install()
+            edge.set(service, "down"); tv.open(); tv.page.clock.run_for(1500); time.sleep(.2); tv.page.clock.run_for(28000); time.sleep(.1)
+            for k in keys:
+                tv.press(k); tv.page.clock.run_for(600)
+            room(f"{name}, waking"); tv.shot(f"after-waking-{name.split()[0].lower()}-{size}")
+            tv.press("Enter"); tv.page.clock.run_for(1000); time.sleep(.1); room(f"{name}, OK pressed")
+            for _ in range(100):
+                tv.page.clock.run_for(1000); time.sleep(.02)
+            check(tv.page.locator("#force").is_visible(), f"{size}: {name}: not answering after 90 s")
+            room(f"{name}, not answering"); tv.shot(f"after-not-answering-{name.split()[0].lower()}-{size}")
+            for _ in range(24):
+                tv.page.clock.run_for(30000); time.sleep(.03)
+            room(f"{name}, stopped trying")
+            edge.set(service, "up"); ctx.close()
 
 
 def s_restart(b, edge, server, host, pw=None):
@@ -646,7 +754,7 @@ def s_uiback(b, edge, server, host, pw=None):
     c, tv = boot(); tv.open(); check(tv.view() == "menu", "reopening the bookmark then gives the menu", tv.view()); c.close()
 
 
-SECTIONS = [s_lobby, s_layout, s_weight, s_tournaments, s_advanced, s_remote, s_coldstart, s_restart, s_night, s_eventtv]
+SECTIONS = [s_lobby, s_layout, s_weight, s_tournaments, s_advanced, s_remote, s_hold, s_room, s_coldstart, s_restart, s_night, s_eventtv]
 if A.headed:
     SECTIONS = [s_uiback]
 if A.only:

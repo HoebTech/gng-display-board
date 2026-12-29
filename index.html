@@ -56,7 +56,7 @@ main{position:absolute;left:36.5rem;top:4.375rem;width:77.5rem;height:58.75rem;
 #st[data-k=wake] #st-h i{border-radius:50%;background:var(--gold)}
 #st[data-k=down] #st-h i{background:var(--gold)}
 #st-t{font-weight:700;font-size:2.75rem;line-height:1.15;white-space:nowrap}
-#st-d{font-size:2.25rem;line-height:1.3;max-width:26.25rem}
+#st-d{white-space:pre-line;font-size:2.25rem;line-height:1.3;max-width:26.25rem}
 #st-b{width:25rem;height:1rem;border-radius:.5rem;overflow:hidden;background:var(--purple)}
 #st-b i{display:block;height:100%;background:var(--gold);transform-origin:0 0;transform:scaleX(0)}
 #hints{margin-top:auto;font-size:2.125rem;line-height:1.3}
@@ -207,6 +207,7 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   var RESUME_SECS   = 8;         // after a browser restart: time to say no
   var RESUME_MAX_MS = 12 * 3600 * 1000;   // tonight, not last week
   var RESUME_AGAIN_MS = 3 * 60 * 1000;    // reopened right after a resume = wants the menu
+  var FRESH_MS = 5000;           // how old "the other one answers" may be before asking again
   var LAST = 'gngtv_last', TAB = 'gngtv_tab';
 
   function $(id) { return document.getElementById(id); }
@@ -225,30 +226,42 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
      tour   An opaque request: it proves something answered, no more. The
             Tournaments service publishes nothing this page may read.
      Neither can prove that a board draws correctly, so no words claim that. */
+  var loaded = false, onLoaded = [];
+  // No check starts before the page has loaded. A picture asked for earlier
+  // would hold the browser's own "loading" for as long as the server is silent.
+  window.addEventListener('load', function () {
+    setTimeout(function () { loaded = true; onLoaded.forEach(function (fn) { fn(); }); onLoaded = []; }, 0);
+  });
   function ask(service, done) {
     var over = false, timer, img, ctrl;
     function end(ok) {
       if (over) { return; }
+      drop(ok);
+      done(ok);
+    }
+    function drop(ok) {
       over = true;
       clearTimeout(timer);
       if (img) { img.onload = img.onerror = null; if (!ok) { img.src = ''; } }
       if (ctrl && !ok) { ctrl.abort(); }
-      done(ok);
     }
-    timer = setTimeout(function () { end(false); }, ATTEMPT_MS);
-    if (service === 'games') {
-      img = new Image();
-      img.onload = function () { end(img.naturalWidth > 0); };
-      img.onerror = function () { end(false); };
-      img.src = new URL('/static/gng-favicon.png?ping=' + Date.now(), $('night').href).href;
-    } else {
-      ctrl = window.AbortController ? new AbortController() : null;
-      fetch($('tour').href, { mode: 'no-cors', cache: 'no-store', credentials: 'omit',
-                              signal: ctrl ? ctrl.signal : undefined })
-        .then(function () { end(true); }, function () { end(false); });
+    function start() {
+      if (over) { return; }
+      timer = setTimeout(function () { end(false); }, ATTEMPT_MS);
+      if (service === 'games') {
+        img = new Image();
+        img.onload = function () { end(img.naturalWidth > 0); };
+        img.onerror = function () { end(false); };
+        img.src = new URL('/static/gng-favicon.png?ping=' + Date.now(), $('night').href).href;
+      } else {
+        ctrl = window.AbortController ? new AbortController() : null;
+        fetch($('tour').href, { mode: 'no-cors', cache: 'no-store', credentials: 'omit',
+                                signal: ctrl ? ctrl.signal : undefined })
+          .then(function () { end(true); }, function () { end(false); });
+      }
     }
-    return function () { over = true; clearTimeout(timer); if (img) { img.onload = img.onerror = null; img.src = ''; }
-                         if (ctrl) { ctrl.abort(); } };
+    if (loaded) { start(); } else { onLoaded.push(start); }
+    return function () { drop(false); };
   }
 
   /* One bounded search: quick tries for FAST_MS, then SLOW_TRIES quiet ones.
@@ -276,7 +289,8 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     v.s = 'asking';
     v.stop = seek(name, function (s) {
       v.s = s;
-      if (s === 'up') { v.was = true; }
+      if (s === 'up') { v.was = true; v.at = now(); }
+      else { confirmOther(name); }
       if (target && target.getAttribute('data-service') === name) {
         if (s === 'up') { leave(); return; }
         stuck = s === 'down' || s === 'stopped' ? s : '';
@@ -285,6 +299,12 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     });
     paint();
   }
+  // One service fails: is it the server or this TV's network? Ask the other one.
+  function other(name) { return name === 'games' ? 'tour' : 'games'; }
+  function confirmOther(name) {
+    var o = svc[other(name)];
+    if (o.s === 'up' && now() - o.at > FRESH_MS) { watch(other(name)); }
+  }
   function watchAll() { watch('games'); watch('tour'); }
   function unwatch() { for (var k in svc) { if (svc[k].stop) { svc[k].stop(); svc[k].stop = null; } } }
   function recheck() {
@@ -292,17 +312,23 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     ['games', 'tour'].forEach(function (name) {
       var v = svc[name];
       if (v.s === 'up') { watch(name); }
-      else if (v.s === 'stopped') { v.stop = ask(name, function (ok) { if (ok) { v.s = 'up'; v.was = true; paint(); } }); }
+      else if (v.s === 'stopped') { v.stop = ask(name, function (ok) { if (ok) { v.s = 'up'; v.was = true; v.at = now(); paint(); } }); }
     });
   }
-  // 'up', 'checking', 'wake' (not up yet), 'lost' (was up, or this TV is offline), 'down'
+  // 'up', 'checking', 'wake' (not up yet), 'down', or 'lost': this TV's network
+  // may be the trouble. Never 'lost' while the other service answers.
+  function answers(name) {      // up, or up a moment ago and just being asked again
+    var v = svc[name];
+    return v.s === 'up' || (v.s === 'asking' && !!v.was && now() - v.since <= QUIET_MS);
+  }
   function kind(name) {
     var v = svc[name];
     if (v.s === 'up') { return 'up'; }
-    if (navigator.onLine === false) { return 'lost'; }
-    if ((v.s === 'asking' || v.s === 'new') && !(now() - v.since > QUIET_MS)) { return v.was ? 'up' : 'checking'; }
+    var alone = !answers(other(name));
+    if (navigator.onLine === false && alone) { return 'lost'; }
+    if ((v.s === 'asking' || v.s === 'new') && !(now() - v.since > QUIET_MS)) { return answers(name) ? 'up' : 'checking'; }
     if (v.s === 'down' || v.s === 'stopped') { return 'down'; }
-    return v.was ? 'lost' : 'wake';
+    return !v.was ? 'wake' : alone ? 'lost' : 'down';
   }
 
   /* ---- words. Everything on screen that changes is set here. ---- */
@@ -315,36 +341,34 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     put($('st-d'), {
       up: 'Checked again when you press OK.',
       checking: 'Looking for the game server.',
-      wake: secs + (secs === 1 ? ' second' : ' seconds') + ' so far. ' + (secs < 60 ? 'It can take 60.' : 'Still trying.'),
-      lost: navigator.onLine === false ? 'This TV has no network. Check its Wi-Fi.'
-          : 'Trying every few seconds. Still down in a minute? Check the TV Wi-Fi.',
-      down: (given ? 'Stopped trying. OK tries again.' : 'No answer so far. Still trying.') +
-            (kind('tour') === 'up' ? ' Tournaments works.' : '')
+      wake: secs + ' sec so far.\n' + (secs < 60 ? 'Can take 60.' : 'Still trying.'),
+      lost: navigator.onLine === false ? 'No network.\nCheck the TV Wi-Fi.' : 'Still trying.\nCheck the TV Wi-Fi.',
+      down: (given ? 'OK tries again.' : 'Still trying.') + (kind('tour') === 'up' ? '\nTournaments works.' : '')
     }[k]);
     $('st-b').hidden = k !== 'wake';
     $('st-b').firstChild.style.transform = 'scaleX(' + Math.min(0.95, secs / 75).toFixed(3) + ')';
 
     var on = document.activeElement, held = target && $('night') === target;
     put($('night-sub'),
-      held ? { down: 'No answer yet. It opens by itself when the games answer.',
-               stopped: 'Still no answer, so it has stopped trying.',
-               slow: 'The server answered, but the screen has not arrived.' }[stuck] || 'You can put the remote down.'
+      held ? { down: 'It opens when the games answer.',
+               stopped: 'No answer, so it stopped trying.',
+               slow: 'The screen is slow to arrive.' }[stuck] || 'You can put the remote down.'
       : k === 'up' || k === 'checking' ? 'One screen for all four games. It follows the host.'
-      : on === $('night') ? { wake: 'Press OK once. It opens by itself when the games are up.',
-                              lost: 'Connection lost. Press OK and it opens when back.',
-                              down: 'No answer yet. Press OK and it opens when they answer.' }[k]
+      : on === $('night') ? { wake: 'Press OK. It opens when the games are up.',
+                              lost: 'Press OK. It opens when back online.',
+                              down: 'Press OK. It opens when the games answer.' }[k]
       : { wake: 'The games are waking up.', lost: 'Connection lost. Trying again.',
-          down: 'The games have not answered yet.' }[k]);
+          down: 'The games are not answering.' }[k]);
     put($('night-cta'), held ? (stuck ? 'Try again' : HELD) : k === 'up' || k === 'checking' ? 'Open event TV' : 'Open when ready');
 
     var t = kind('tour');
     put($('tour-sub'),
       target === $('tour') ? waitingWords()
       : t === 'up' || t === 'checking' ? 'Its own board. Does not wait for the games.'
-      : on === $('tour') ? 'Not answering yet. OK opens it when it does.'
+      : on === $('tour') ? 'No answer yet. OK opens it when ready.'
       : t === 'lost' ? 'Connection lost. Trying again.' : 'Not answering yet.');
     all('.board [data-open]').forEach(function (b) {
-      put(b.querySelector('.sub'), target !== b ? 'board only' : stuck ? 'Try again' : HELD);
+      put(b.querySelector('.sub'), target !== b ? 'board only' : stuck ? 'Retry' : 'Got it. Opens when ready.');
     });
     all('.pick').forEach(function (p) {
       p.classList.toggle('held', p === target);
@@ -357,7 +381,7 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   }
   function waitingWords() {
     return { down: 'No answer. Still trying.', stopped: 'No answer. OK tries again.',
-             slow: 'Slow to load. OK tries again.' }[stuck] || HELD;
+             slow: 'Slow. OK tries again.' }[stuck] || 'Got it. Opens when ready.';
   }
 
   /* ---- views. History holds them, so the remote's Back always means "up
@@ -400,7 +424,8 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   /* ---- opening a destination: always asks again first ---- */
   function open(link, resumed) {
     link.focus();
-    save('localStorage', LAST, { id: link.id, at: Date.now(), resumed: !!resumed });
+    // Only Game Night is carried on after a restart; anything else forgets it.
+    save('localStorage', LAST, link.id === 'night' ? { id: 'night', at: Date.now(), resumed: !!resumed } : null);
     enter('opening', { id: link.id });
     begin(link);
   }
@@ -423,14 +448,14 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   /* ---- after a browser restart: carry on, unless told not to ---- */
   var resumeTimer = null, resumeText = '';
   function stopResume() { clearInterval(resumeTimer); resumeTimer = null; }
-  function offerResume(link) {
-    var left = RESUME_SECS, name = link.getAttribute('data-name');
+  function offerResume() {
+    var left = RESUME_SECS, link = $('night'), name = link.getAttribute('data-name');
     show('resume', 're-go');
     watchAll();
     put($('re-title'), 'Back to ' + name);
     resumeText = 'This TV was showing ' + name + '.';
     function tell() { put($('re-text'), resumeText + ' Opening in ' + left + '…'); }
-    function go() { stopResume(); show(link.closest('main').id, link.id); open(link, true); }
+    function go() { stopResume(); show('menu', 'night'); open(link, true); }
     tell();
     resumeTimer = setInterval(function () {
       left -= 1;
@@ -462,9 +487,16 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     }
   });
   function advanced() { $('to-advanced').focus(); enter('advanced'); show('advanced', 'b-survey'); }
-  document.addEventListener('mouseover', function (e) {   // Silk's on-screen cursor
+  /* Silk's on-screen cursor. Only a cursor that really moved may take the
+     selection: when the screen changes under a resting one, the browser reports
+     it again at the same place. */
+  var cursor = '';
+  document.addEventListener('mousemove', function (e) {
+    var was = cursor;
+    cursor = e.screenX + ',' + e.screenY;
+    if (!was || was === cursor || target) { return; }
     var el = e.target.closest('[data-nav]');
-    if (el && !target && el !== document.activeElement) { pauseResume(); el.focus(); }
+    if (el && el !== document.activeElement) { pauseResume(); el.focus(); }
   });
   document.addEventListener('focusin', paint);
 
@@ -503,7 +535,9 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
 
   /* ---- network and wake ---- */
   window.addEventListener('online', function () { if (target) { begin(target); } else { watchAll(); } });
-  window.addEventListener('offline', function () { if (!target) { watchAll(); } else { paint(); } });
+  window.addEventListener('offline', function () {
+    if (target) { watch(other(target.getAttribute('data-service'))); } else { watchAll(); }
+  });
   document.addEventListener('visibilitychange', function () { if (!document.hidden && !target) { watchAll(); } });
   setInterval(recheck, RECHECK_MS);
   setInterval(function () { if (!document.hidden && (target || svc.games.s !== 'up' || svc.tour.s !== 'up')) { paint(); } }, 1000);
@@ -523,12 +557,16 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
       save('localStorage', LAST, null);
       last = null;
     }
-    // The bookmark opened again on top of the menu is a fresh start: Game Night is selected.
-    if (type !== 'back_forward' && here().v === 'menu') { history.replaceState({ v: 'menu' }, ''); }
+    if (last && last.id !== 'night') { save('localStorage', LAST, null); last = null; }
+    // A fresh start is the menu with Game Night selected. A restarted browser can
+    // bring back a page that was on Advanced or waiting for something else: ignored.
+    if (type !== 'back_forward' && here().v && !(here().v === 'opening' && here().id === 'night')) {
+      history.replaceState({ v: 'menu' }, '');
+    }
     var age = last ? Date.now() - last.at : -1;
-    if (!here().v && !sameTab && last && $(last.id) && age >= 0 && age < RESUME_MAX_MS &&
+    if (!here().v && !sameTab && last && age >= 0 && age < RESUME_MAX_MS &&
         !(last.resumed && age < RESUME_AGAIN_MS)) {
-      offerResume($(last.id));
+      offerResume();
     } else {
       route();
     }
