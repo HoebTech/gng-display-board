@@ -11,6 +11,7 @@
  * POST /<site>/<mode> on the control port changes how a site behaves:
  *   up | down (connection dropped) | hang (accepted, never answered)
  *   | booting (a 502 page, as a host shows while a service starts)
+ *   | cut (up, until a TV asks for a game's board: from that moment down)
  * GET /log returns every request seen.
  *
  * Usage: node edge.js TLS_PORT CONTROL_PORT APP_PORT KEY CERT
@@ -30,6 +31,7 @@ function forward(req) {
 function gate(req, sock) {              // true = answer normally
   const site = SITES[(req.headers.host || '').split(':')[0]];
   log.push({ t: Date.now(), site, mode: mode[site], method: req.method, url: req.url });
+  if (mode[site] === 'cut' && /\/tv\/board/.test(req.url)) { setMode(site, 'down'); }
   if (!site || mode[site] === 'down') { sock.destroy(); return null; }
   if (mode[site] === 'hang') { return null; }
   return site;
@@ -58,9 +60,13 @@ const server = https.createServer({ key: fs.readFileSync(key), cert: fs.readFile
   req.pipe(up);
 });
 const open = new Set();
+function setMode(site, m) {
+  mode[site] = m;
+  if (site === 'games' && m !== 'up' && m !== 'cut') { open.forEach((s) => s.destroy()); }
+}
 server.on('upgrade', (req, sock, head) => {
   const site = gate(req, sock);
-  if (site !== 'games' || mode.games !== 'up') { sock.destroy(); return; }
+  if (site !== 'games' || (mode.games !== 'up' && mode.games !== 'cut')) { sock.destroy(); return; }
   const up = net.connect(appPort, '127.0.0.1', () => {
     const h = forward(req);
     up.write(`${req.method} ${req.url} HTTP/1.1\r\n` + Object.keys(h).map((k) => `${k}: ${h[k]}\r\n`).join('') + '\r\n');
@@ -75,7 +81,6 @@ server.listen(+tlsPort, '127.0.0.1');
 http.createServer((req, res) => {
   if (req.url === '/log') { res.end(JSON.stringify(log)); return; }
   const [, site, m] = req.url.split('/');
-  mode[site] = m;
-  if (site === 'games' && m !== 'up') { open.forEach((s) => s.destroy()); }
+  setMode(site, m);
   res.end('ok');
 }).listen(+ctlPort, '127.0.0.1', () => console.log('ready'));

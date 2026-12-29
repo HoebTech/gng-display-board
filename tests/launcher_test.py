@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GNG-TV-001: the Fire Stick launcher, driven end to end in real Chromium.
+"""GNG-TV-001 / 002: the Fire Stick launcher, driven end to end in real Chromium.
 
     python tests/launcher_test.py --games PATH_TO_game-night-guild-games --out DIR [--headed]
 
@@ -124,9 +124,22 @@ class TV:
     def words(self, sel):
         return self.page.evaluate("s => document.querySelector(s).textContent.trim()", sel)
 
+    def board(self):
+        """The game's own board, while the event TV shows it inside its page."""
+        try:
+            if self.page.evaluate("!!document.body && document.body.dataset.board === 'yes'"):
+                return next(f for f in self.page.frames if f.parent_frame and f.url.startswith("http"))
+        except Exception:  # noqa: BLE001  mid-navigation, or no board
+            pass
+        return None
+
     def at(self, url):
-        p, u = urlparse(self.page.url), urlparse(url)
-        return (p.netloc, p.path) == (u.netloc, u.path)
+        """The page's own address, or that of the board drawn on it."""
+        u, seen = urlparse(url), [self.page.url] + [f.url for f in [self.board()] if f]
+        return any((urlparse(s).netloc, urlparse(s).path) == (u.netloc, u.path) for s in seen)
+
+    def body(self):
+        return (self.board() or self.page).inner_text("body")
 
     def wait(self, fn, seconds=15):
         end = time.time() + seconds
@@ -140,7 +153,7 @@ class TV:
         return False
 
     def screen(self):
-        return self.page.evaluate("""() => { const s=[...document.querySelectorAll('[data-screen]')].filter(e=>!e.hidden);
+        return self.page.evaluate("""() => { if (document.body.dataset.board === 'yes') return 'board'; const s=[...document.querySelectorAll('[data-screen]')].filter(e=>!e.hidden);
             return s.length===1 ? s[0].dataset.screen : null; }""")
 
     def role(self, name):
@@ -409,7 +422,8 @@ def s_coldstart(b, edge, server, host):
             tv.page.clock.run_for(1000); time.sleep(.03)
         r = tv.page.evaluate(SAFE); check(not r["bad"] and tv.page.locator("#force").is_visible(), f"{name}: not-answering state fits", r)
         tv.shot(f"after-not-answering-{name}-1080p")
-        tv.press("ArrowRight"); check(tv.focus() == "force", f"{name}: Open anyway is reachable", tv.focus())
+        open_anyway_is_right(tv, name)
+        tv.press("ArrowRight")
         edge.set(service, "up"); tv.press("Enter")
         check(tv.wait(lambda: not tv.at(LAUNCHER), 6), f"{name}: Open anyway opens it", tv.page.url)
         ctx.close()
@@ -537,6 +551,73 @@ def s_hold(b, edge, server, host):
         ctx.close()
 
 
+def open_anyway_is_right(tv, name):
+    """Open anyway is the last thing on the right of its choice, and Right is the key to it."""
+    where = tv.page.evaluate("""() => { const f=document.querySelector('#force').getBoundingClientRect(), on=document.activeElement;
+        const keys=[...on.querySelectorAll('.ok')].filter(e=>e.checkVisibility()).map(e=>e.getBoundingClientRect());
+        return {focus: on.id, keys: keys.length, clear: keys.every(k=>k.right < f.left && k.bottom > f.top), row: on.getBoundingClientRect().right - f.right < 80}; }""")
+    held = where["focus"]
+    check(where["keys"] == 1 and where["clear"] and where["row"], f"{name}: Open anyway is drawn to the right of the OK key", where)
+    tv.press("ArrowRight"); right = tv.focus(); view = tv.view()
+    tv.press("ArrowLeft"); check(right == "force" and view == tv.view() == "opening" and tv.focus() == held,
+                                 f"{name}: Right goes to it, Left comes back, nothing is cancelled", (right, view, tv.focus()))
+
+
+def s_silent(b, edge, server, host):
+    """Design review of 8eb7fc0: nothing answers at all, for longer than 90 s."""
+    def run(tv, seconds, step=1000):
+        for _ in range(int(seconds * 1000 / step)):
+            tv.page.clock.run_for(step); time.sleep(.02)
+
+    def wifi(tv, label, title):
+        t, d, seen = tv.words("#st-t"), tv.words("#st-d"), tv.page.evaluate("document.querySelector('#screen').innerText")
+        check(t == title and "Check the TV Wi-Fi" in d and "Tournaments works" not in seen, f"{label}: '{title}', check the TV Wi-Fi", (t, d))
+        r = tv.page.evaluate(SAFE); check(not r["bad"], f"{label}: fits", r)
+
+    # 1. Wi-Fi guidance stays: on the menu, and with each kind of choice waiting.
+    for keys, name in (([], "menu"), (["Enter"], "Game Night"), (["ArrowDown", "Enter"], "Tournaments"), (["ArrowDown", "ArrowDown", "Enter", "Enter"], "a single board")):
+        ctx = ctx_for(b, "720p"); tv = TV(ctx); tv.page.clock.install(); tv.open(); run(tv, 2)
+        check(tv.wait(lambda: tv.words("#st-t") == UP, 5), f"{name}: both answered at first", tv.words("#st-t"))
+        if name == "a single board":
+            tv.press(*keys[:-1]); tv.page.clock.run_for(700); keys = keys[-1:]
+        edge.set("games", "down"); edge.set("tour", "down")
+        if keys:
+            tv.press(*keys)
+        else:
+            tv.page.clock.run_for(300000)
+        run(tv, 20); wifi(tv, f"{name}, 20 s of silence", "Reconnecting")
+        run(tv, 100); wifi(tv, f"{name}, two minutes", "Reconnecting")
+        tv.shot(f"after-silent-2min-{name.split()[-1].lower()}-720p")
+        run(tv, 14 * 60, 30000); wifi(tv, f"{name}, stopped trying", "Not connected")
+        if name == "Game Night":
+            tv.shot("after-silent-stopped-720p")
+            edge.set("tour", "up"); tv.press("Enter"); run(tv, 12)
+            check("Wi-Fi" not in tv.words("#st-d"), "Tournaments answers again: the Wi-Fi is no longer blamed", (tv.words("#st-t"), tv.words("#st-d")))
+        edge.set("games", "up"); edge.set("tour", "up"); ctx.close()
+
+    # 2. "Tournaments works" is never said on an old answer. Every wording after the OK is recorded.
+    for wait, label in ((0, "just now"), (45, "45 s ago"), (280, "minutes ago")):
+        ctx = ctx_for(b, "720p"); tv = TV(ctx); tv.page.clock.install(); tv.open(); run(tv, 2)
+        edge.set("games", "down"); tv.press("Enter"); run(tv, 110)
+        check("Tournaments works" in tv.words("#st-d"), "games silent, Tournaments answering: says so", tv.words("#st-d"))
+        edge.set("tour", "down")
+        if wait:
+            run(tv, wait, 5000)
+        tv.page.evaluate("""() => { window.said=[]; const n=document.querySelector('#st-d'), k=()=>said.push(n.textContent);
+            document.addEventListener('keydown', () => { said.length=0; setTimeout(k,0); }, true); new MutationObserver(k).observe(n,{childList:true,characterData:true,subtree:true}); }""")
+        tv.press("Enter"); run(tv, 130)
+        said = tv.page.evaluate("said")
+        check(said and not any("Tournaments works" in s for s in said), f"Tournaments answered {label}, both silent at OK: never 'Tournaments works'", said)
+        check("Check the TV Wi-Fi" in tv.words("#st-d"), "and it ends on the Wi-Fi", tv.words("#st-d"))
+        edge.set("games", "up"); edge.set("tour", "up"); ctx.close()
+    ctx = ctx_for(b, "720p"); tv = TV(ctx); tv.page.clock.install(); edge.set("games", "down"); tv.open(); run(tv, 100); run(tv, 13 * 60, 30000)
+    # The five-minute look at Tournaments is over a minute old by now.
+    n = tv.page.evaluate("performance.now()") / 1000 % 300; run(tv, max(0, 80 - n), 2000)
+    check("Tournaments works" not in tv.words("#st-d") and tv.words("#st-d") == "OK tries again.", "nothing asked for minutes: no claim either way", tv.words("#st-d"))
+    tv.press("Enter"); run(tv, 12); check("Tournaments works" in tv.words("#st-d") or tv.words("#st-t") == "Waking up", "one OK asks both again", (tv.words("#st-t"), tv.words("#st-d")))
+    edge.set("games", "up"); ctx.close()
+
+
 def s_room(b, edge, server, host):
     """More of the design review: the waiting and not-answering words have room at every size."""
     ROOM = """() => { const bad=[], rem=parseFloat(getComputedStyle(document.documentElement).fontSize), lines=el=>{ const c=document.createRange(); c.selectNodeContents(el);
@@ -562,6 +643,7 @@ def s_room(b, edge, server, host):
                 tv.page.clock.run_for(1000); time.sleep(.02)
             check(tv.page.locator("#force").is_visible(), f"{size}: {name}: not answering after 90 s")
             room(f"{name}, not answering"); tv.shot(f"after-not-answering-{name.split()[0].lower()}-{size}")
+            open_anyway_is_right(tv, f"{size}: {name}")
             for _ in range(24):
                 tv.page.clock.run_for(30000); time.sleep(.03)
             room(f"{name}, stopped trying")
@@ -648,7 +730,7 @@ def s_night(b, edge, server, host):
     for code, name in zip(v.CODES[:3], ("The Regulars", "Brainiacs", "Quiz Khalifa")):
         phones[code] = v.Browser(server, code); phones[code].code = code; v.claim(phones[code], code, name)
     both(lambda tv: tv.wait(lambda: tv.role("team-count") == "3"), "team count follows three registrations live")
-    both(lambda tv: "linked up" in tv.page.inner_text("body").lower(), "content is loaded, so the lobby announces the first game: Linked Up")
+    both(lambda tv: "linked up" in tv.body().lower(), "content is loaded, so the lobby announces the first game: Linked Up")
     shots("0-lobby")
     skill = dict(zip(v.CODES[:3], (2, 1, 0)))
     play = {"linked_up": v.play_linked_up, "off_the_top": v.play_off_the_top,
@@ -661,14 +743,14 @@ def s_night(b, edge, server, host):
         for code, p in phones.items():
             v.follow(p)
         check(all(v.in_game(p, key) for p in phones.values()), f"{name}: the three teams are in the game")
-        before = [tv.page.inner_text("body") for tv in tvs]
+        before = [tv.body() for tv in tvs]
         play[key](server, host, phones, skill)
         for tv in tvs:
             tv.page.wait_for_timeout(1500)
         got = v.totals(server, key)
         check(sum(got.values()) > 0, f"{name}: a real round was played and scored", got)
         for tv, was in zip(tvs, before):
-            check(tv.at(url) and tv.page.inner_text("body") != was, f"{tv.size}: {name}: the board changed live as it was played")
+            check(tv.at(url) and tv.body() != was, f"{tv.size}: {name}: the board changed live as it was played")
         shots(f"{i}-{key}")
         if i == 2:                      # one direct game-to-game switch, the rest through a break
             continue
@@ -681,6 +763,7 @@ def s_night(b, edge, server, host):
     shots("5-end")
     v.start_fresh(host)
     both(lambda tv: tv.event_screen("tv01", 15), "Start Fresh: lobby again")
+    both(lambda tv: tv.at(EVENT), "the address was the event TV's from the first OK to the last screen")
     check([tv.presses for tv in tvs] == base == [1, 1], "the remote was pressed exactly once all night", [tv.presses for tv in tvs])
     both(lambda tv: not tv.errors, "no page error", lambda tv: tv.errors)
     for tv in tvs:
@@ -689,7 +772,7 @@ def s_night(b, edge, server, host):
 
 
 def s_eventtv(b, edge, server, host):
-    """Which duties the event TV already has, observed, and where nothing on the page can help."""
+    """After the launcher's one OK, the event TV looks after itself: every network loss, no remote."""
     v.start_fresh(host); v.load_content(host); v.set_registration(host, True)
     tv = TV(ctx_for(b)).open(); tv.page.wait_for_timeout(600); tv.press("Enter")
     check(tv.event_screen("tv01"), "event TV: the lobby", tv.screen())
@@ -699,28 +782,42 @@ def s_eventtv(b, edge, server, host):
     v.choose_game(host, "linked_up"); tv.ctx.set_offline(False)
     lu = "https://games.gamenightguild.app/linked/tv/board"
     check(tv.wait(lambda: tv.at(lu), 45), "event TV: Wi-Fi back, it catches up to the game opened meanwhile", tv.page.url)
-    tv.page.wait_for_load_state("load"); tv.ctx.set_offline(True); tv.page.wait_for_timeout(4000)
+    check(tv.page.evaluate("window.__same") == 1, "event TV: without its page ever changing")
+    tv.ctx.set_offline(True); tv.page.wait_for_timeout(4000)
     v.choose_game(host, "trivia"); tv.page.wait_for_timeout(3000)
     check(tv.at(lu), "event TV: Wi-Fi drops on a board, the board stays")
     tv.ctx.set_offline(False)
     check(tv.wait(lambda: tv.at("https://games.gamenightguild.app/trivia/tv/board"), 60), "event TV: Wi-Fi back on a board, it moves to the current game", tv.page.url)
-    tv.page.reload(); tv.page.wait_for_timeout(1500)
+    tv.page.reload(); tv.page.wait_for_timeout(2500)
     check(tv.at("https://games.gamenightguild.app/trivia/tv/board"), "event TV: reload on a board keeps the board")
     server.stop(); tv.page.wait_for_timeout(5000); server.start()
     host2 = v.host_sign_in(server); v.choose_game(host2, "")
     check(tv.event_screen("tv02", 45), "event TV: server restarted under a board, it still follows the host")
     tv.page.reload(); check(tv.event_screen("tv02"), "event TV: reload in intermission stays in intermission")
-    # The gap: the network goes in the five seconds between "Next up" and the board.
-    v.choose_game(host2, "survey_says"); tv.event_screen("tv03", 6)
-    edge.set("games", "down"); tv.page.wait_for_timeout(9000)
-    stuck = not tv.wait(lambda: tv.at("https://games.gamenightguild.app/survey/tv/board") and tv.page.query_selector("#gngev-tv-follow"), 1)
-    edge.set("games", "up"); tv.page.wait_for_timeout(15000)
-    healed = tv.page.evaluate("!!document.getElementById('gngev-tv-follow')")
-    tv.shot("limitation-network-lost-mid-switch-1080p")
-    note(f"LIMITATION PROBE: server unreachable during the page change to a board: browser error page={stuck}; recovered by itself within 15 s={healed}")
-    tv.back(); check(tv.wait(lambda: tv.at(LAUNCHER) and tv.view() == "menu"), "from that error page, Back is the menu", tv.page.url)
+    # The network goes in the five seconds between "Next up" and the board: once a dead end, in every game.
+    n, tv.errors[:] = tv.presses, []
+    tv.page.evaluate("window.__same = 2")
+    for name, key, path in BOARDS:
+        edge.set("games", "cut")            # up, until the TV asks for a board: then gone
+        v.choose_game(host2, key)
+        check(tv.event_screen("tv03", 10), f"{name}: 'Next up'", tv.screen())
+        tv.page.wait_for_timeout(8000)
+        check(tv.at(EVENT) and tv.screen() == "tv03" and tv.role("tv03-name") == name, f"{name}: network lost mid-switch: 'Next up' stays, no browser error page", (tv.page.url, tv.screen()))
+        if key == "linked_up":
+            tv.shot("network-lost-mid-switch-1080p")
+        edge.set("games", "up"); t = time.time()
+        check(tv.wait(lambda: tv.at("https://games.gamenightguild.app" + path), 40), f"{name}: and its board opens by itself", tv.screen())
+        note(f"{name}: board on screen {time.time() - t:.1f} s after the network returned")
+    # The host moves on while the TV is cut off mid-switch: it shows where the night is NOW.
+    edge.set("games", "cut"); v.choose_game(host2, "linked_up"); tv.event_screen("tv03", 10); tv.page.wait_for_timeout(6000)
+    v.choose_game(host2, "off_the_top"); edge.set("games", "up")
+    check(tv.wait(lambda: tv.at("https://games.gamenightguild.app/offtop/tv/board"), 60), "cut off mid-switch while the host changes game: the current one", tv.screen())
+    # A board that arrived without its script says so in the console; that try is never shown.
+    errors = [e for e in tv.errors if "io is not defined" not in e]
+    check(tv.page.evaluate("window.__same") == 2 and tv.presses == n and not errors, "all of it on one page, remote untouched, no page error", (tv.presses - n, errors))
+    tv.back(); check(tv.wait(lambda: tv.at(LAUNCHER) and tv.view() == "menu"), "Back from a board is the menu", tv.page.url)
     tv.page.wait_for_timeout(600); tv.press("Enter")
-    check(tv.wait(lambda: tv.at("https://games.gamenightguild.app/survey/tv/board"), 12), "and one OK is back on the current game", tv.page.url)
+    check(tv.wait(lambda: tv.at("https://games.gamenightguild.app/offtop/tv/board"), 12), "and one OK is back on the current game", tv.page.url)
     v.choose_game(host2, ""); tv.ctx.close()
 
 
@@ -751,10 +848,16 @@ def s_uiback(b, edge, server, host, pw=None):
     ui_back(tv)
     note(f"browser Back after an UNTOUCHED resume lands on: {tv.page.url}")
     c.close()
-    c, tv = boot(); tv.open(); check(tv.view() == "menu", "reopening the bookmark then gives the menu", tv.view()); c.close()
+    c, tv = boot(); tv.open(); check(tv.view() == "menu", "reopening the bookmark then gives the menu", tv.view())
+    # After games have come and gone on the event TV, one Back is still the menu.
+    tv.page.wait_for_timeout(600); tv.press("Enter"); tv.wait(lambda: tv.at(EVENT))
+    for _, key, path in BOARDS[:2]:
+        v.choose_game(host, key); check(tv.wait(lambda: tv.at("https://games.gamenightguild.app" + path), 20), f"on the {key} board")
+    ui_back(tv); check(tv.at(LAUNCHER) and tv.view() == "menu", "browser Back from the second game's board: the menu", tv.page.url)
+    v.choose_game(host, ""); c.close()
 
 
-SECTIONS = [s_lobby, s_layout, s_weight, s_tournaments, s_advanced, s_remote, s_hold, s_room, s_coldstart, s_restart, s_night, s_eventtv]
+SECTIONS = [s_lobby, s_layout, s_weight, s_tournaments, s_advanced, s_remote, s_hold, s_silent, s_room, s_coldstart, s_restart, s_night, s_eventtv]
 if A.headed:
     SECTIONS = [s_uiback]
 if A.only:
