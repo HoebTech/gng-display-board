@@ -14,8 +14,11 @@
 
     Game Night    https://games.gamenightguild.app/event/tv follows the whole
                   night by itself (lobby, each game, intermission, end) and
-                  reconnects by itself. This page only gets the TV there and
-                  back: it holds no event logic.
+                  reconnects by itself. It is shown in a frame of this page,
+                  so losing the Wi-Fi on the way there can't leave the TV
+                  on a browser error (GNG-TV-003). This page holds no
+                  event logic. The games server lets only this page's
+                  address do that: see EVENT_LAUNCHER_ORIGIN there.
     Tournaments   its own service, checked and opened on its own.
     Advanced      each game's standalone board. These do NOT follow the night.
 -->
@@ -99,6 +102,11 @@ main{position:absolute;left:36.5rem;top:4.375rem;width:77.5rem;height:58.75rem;
 /* in a row it is the last thing on the right, so Right is the way to it */
 .cell:not(.hero) #force{bottom:auto;top:50%;margin-top:-2.625rem}
 .cell:not(.hero) .held.failed:focus .ok{margin-right:21.5rem}
+
+/* The event screen, in its frame: laid out at full size from the start so it can
+   get ready, seen only once it has said it is whole. */
+#tv{position:fixed;left:0;top:0;width:100%;height:100%;border:0;background:var(--navy);visibility:hidden}
+[data-tv=on] #tv{visibility:visible;z-index:9}
 
 /* ---- advanced, resume ---- */
 main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacing:-.03em}
@@ -204,7 +212,13 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   var SLOW_GAP_MS   = 30000;     // after that: quiet checks...
   var SLOW_TRIES    = 20;        // ...ten minutes of them, then stop
   var QUIET_MS      = 4000;      // a check this quick needs no words
-  var LEAVE_MS      = 30000;     // destination answered but the page never left
+  var LEAVE_MS      = 30000;     // destination answered but its screen is not here yet
+  // The event screen, arriving in its frame:
+  var ARRIVE_MS     = [10000, 15000, 30000, 45000];  // nothing heard (a page cut off half-way is silent): ask again
+  var SIGN_MS       = 3000;      // something arrived, but it never said it is the event screen
+  var AGAIN_MS      = [500, 1000, 2000, 4000, 8000, 15000, 30000];
+  var GIVE_UP_MS    = 15 * 60000;                    // then stop, until OK or the network returns
+  var NEARLY_MAX    = 5;         // one that works but lacks a file is shown after this many tries
   var RECHECK_MS    = 300000;    // idle menu: one look every five minutes
   var RESUME_SECS   = 8;         // after a browser restart: time to say no
   var RESUME_MAX_MS = 12 * 3600 * 1000;   // tonight, not last week
@@ -344,6 +358,7 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   /* ---- words. Everything on screen that changes is set here. ---- */
   var HELD = 'Got it. Opening as soon as it can.';
   function paint() {
+    if (tv && tv.on) { return; }                     // the event screen covers all of this
     var k = kind('games'), v = svc.games, secs = Math.max(0, Math.round((now() - v.since) / 1000)) || 0;
     var given = v.s === 'stopped';
     $('st').setAttribute('data-k', k);
@@ -416,7 +431,7 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     history.replaceState({ v: here().v || 'menu', f: f }, '');
     history.pushState(state, '');
   }
-  function letGo() { clearTimeout(leaveTimer); target = null; stuck = ''; }
+  function letGo() { clearTimeout(leaveTimer); closeTv(); target = null; stuck = ''; }
   function route() {
     var s = here(), then = afterBack;
     afterBack = null;
@@ -449,15 +464,82 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     // One OK asks both again, unless the other one is fine or still being asked.
     if (!o.stop || o.s === 'down' || o.s === 'stopped') { watch(other(name)); }
   }
-  function leave() {
+  function leave(anyway) {
     var to = target.href;
     stuck = '';
     unwatch();
+    if (target.id === 'night' && !anyway) { openTv(); return; }
+    closeTv();
     paint();
     leaveTimer = setTimeout(function () { stuck = 'slow'; paint(); }, LEAVE_MS);
     // replace(): "waiting" leaves history, so Back from the TV screen is the menu.
     window.location.replace(to);
   }
+
+  /* ---- Game Night opens INSIDE this page (GNG-TV-003) --------------------
+     A page change is the one thing no page can repair: lose the Wi-Fi between
+     the check above and the event screen's first bytes and the TV is left on
+     the browser's own error page. So this page stays, and the event screen is
+     loaded into a frame behind "Got it". It is shown only once it has said, from
+     its own address, that it arrived whole. Until then it is asked for again,
+     each time after a fresh check. What it shows and how it follows the host is
+     its own business; nothing else is ever read from it or sent to it. */
+  var tv = null;
+  var HOME = new URL($('night').href).origin;
+  function openTv() {
+    if (!tv) { tv = { since: now(), fails: 0, nearly: 0, on: false, frame: null, timer: null }; }
+    var mine = tv, f = document.createElement('iframe');   // a new one each time: no Back entries
+    dropFrame();
+    if (now() - mine.since > LEAVE_MS) { stuck = 'slow'; }
+    f.id = 'tv';
+    f.title = 'Event TV';
+    f.tabIndex = -1;
+    f.addEventListener('load', function () {
+      if (tv !== mine || mine.frame !== f || mine.on) { return; }
+      clearTimeout(mine.timer);
+      mine.timer = setTimeout(tvFailed, SIGN_MS);
+    });
+    f.setAttribute('sandbox', 'allow-scripts allow-same-origin');      // it can never move this page
+    f.src = $('night').href + '?launcher=1';
+    mine.frame = f;
+    mine.timer = setTimeout(tvFailed, ARRIVE_MS[Math.min(mine.fails, ARRIVE_MS.length - 1)]);
+    document.body.appendChild(f);
+    paint();
+  }
+  function dropFrame() {
+    var f = tv.frame;
+    clearTimeout(tv.timer);
+    tv.frame = null;             // first: taking a frame away while it loads fires its 'load'
+    if (f) { f.parentNode.removeChild(f); }
+  }
+  function closeTv() {
+    if (!tv) { return; }
+    dropFrame();
+    tv = null;
+    document.body.removeAttribute('data-tv');
+  }
+  function tvFailed() {
+    var pause = AGAIN_MS[Math.min(tv.fails, AGAIN_MS.length - 1)];
+    dropFrame();
+    tv.fails += 1;
+    if (now() - tv.since > GIVE_UP_MS) { stuck = 'stopped'; paint(); return; }
+    tv.timer = setTimeout(function () { watch('games'); }, pause);
+  }
+  window.addEventListener('message', function (e) {
+    if (!tv || tv.on || !tv.frame || e.origin !== HOME || e.source !== tv.frame.contentWindow) { return; }
+    var said = e.data && e.data.gngtv === 1 ? e.data.state : '';
+    if (said === 'nearly' && tv.nearly >= NEARLY_MAX) { said = 'ready'; }
+    if (said === 'nearly') { tv.nearly += 1; }
+    if (said === 'nearly' || said === 'parts') { tvFailed(); }
+    if (said !== 'ready') { return; }
+    clearTimeout(tv.timer);
+    unwatch();
+    stuck = '';
+    paint();
+    tv.on = true;
+    document.body.setAttribute('data-tv', 'on');
+    all('main').forEach(function (m) { m.hidden = true; });      // nothing behind it can be pressed
+  });
 
   /* ---- after a browser restart: carry on, unless told not to ---- */
   var resumeTimer = null, resumeText = '';
@@ -492,7 +574,7 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
     if (now() - pressedAt < 500) { return; }
     pressedAt = now();
     if (el === target) { if (stuck) { begin(el); } }
-    else if (el.id === 'force') { leave(); }
+    else if (el.id === 'force') { leave(true); }
     else if (el.hasAttribute('data-open')) { open(el, false); }
     else if (el.hasAttribute('data-back')) { history.back(); }
     else if (el.id === 're-menu') { save('localStorage', LAST, null); route(); }
@@ -536,6 +618,7 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   }
   document.addEventListener('keydown', function (e) {
     if (e.altKey || e.ctrlKey || e.metaKey) { return; }    // Alt+Left is the browser's Back
+    if (tv && tv.on) { return; }                           // the event screen needs no keys
     var dir = DIR[e.key] || DIR[e.keyCode];
     if (dir) { e.preventDefault(); pauseResume(); if (!afterBack) { move(dir); } return; }
     if (e.key === 'Enter' || e.keyCode === 13) {
@@ -548,8 +631,10 @@ main h1,main h2{font-weight:800;font-size:5.25rem;line-height:1.05;letter-spacin
   });
 
   /* ---- network and wake ---- */
-  window.addEventListener('online', function () { if (target) { begin(target); } else { watchAll(); } });
+  // With the event screen up, it looks after itself.
+  window.addEventListener('online', function () { if (tv && tv.on) { return; } if (target) { begin(target); } else { watchAll(); } });
   window.addEventListener('offline', function () {
+    if (tv && tv.on) { return; }
     if (target) { watch(other(target.getAttribute('data-service'))); } else { watchAll(); }
   });
   document.addEventListener('visibilitychange', function () { if (!document.hidden && !target) { watchAll(); } });
